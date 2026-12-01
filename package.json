@@ -1,0 +1,19 @@
+{
+  "name": "ig-termux-engine",
+  "version": "1.0.0",
+  "description": "Termux-ready autonomous Instagram DM & outreach engine with interactive login, checkpoint/email verification, external LLM, and web UI",
+  "main": "dist/index.js",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "instagram-private-api": "^1.46.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}
