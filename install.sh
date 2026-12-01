@@ -2,11 +2,12 @@
 set -e
 
 echo "========================================="
-echo "  IG Termux Engine - Kurulum Basliyor"
+echo "  IG Termux Engine (Chromium) Kurulumu"
 echo "========================================="
 
 pkg update -y
-pkg install -y nodejs-lts
+pkg install -y tur-repo
+pkg install -y nodejs-lts chromium
 
 echo "[1/3] Bagimliliklar yukleniyor..."
 npm install

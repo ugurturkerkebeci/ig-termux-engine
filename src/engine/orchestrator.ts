@@ -257,14 +257,19 @@ export class ConversationOrchestrator {
         break;
       }
 
-      const domMessages = await this.ig.readThread(next.threadId);
+      const threadData = await this.ig.readThread(next.username);
+      const domMessages = threadData.messages;
       if (domMessages.length > 0 && domMessages[domMessages.length - 1].role === "assistant") {
         continue;
       }
 
-      const existing = this.store.getContact(next.username);
+      const canonicalUser = threadData.realUsername || next.username;
+      const existing = this.store.getContact(canonicalUser) ?? this.store.getContact(next.username);
+      if (threadData.realUsername && threadData.realUsername.toLowerCase() !== next.username.toLowerCase()) {
+        this.store.deleteContact(next.username);
+      }
       const record: ContactRecord = existing ?? {
-        username: next.username,
+        username: canonicalUser,
         threadId: next.threadId,
         status: "active",
         firstContactedAt: Date.now(),
@@ -272,6 +277,7 @@ export class ConversationOrchestrator {
         lastCheckedAt: Date.now(),
         history: [],
       };
+      record.username = canonicalUser;
       record.threadId = next.threadId;
       record.history.push({ role: "user", content: next.lastMessageText, timestamp: Date.now() });
 
@@ -279,11 +285,11 @@ export class ConversationOrchestrator {
         ? domMessages.map((m) => ({ ...m, timestamp: Date.now() }))
         : record.history;
 
-      const replyText = await this.llm.generateReply(next.username, historyForLLM, false);
-      const sendResult = await this.ig.sendDM(next.username, replyText, next.threadId);
+      const replyText = await this.llm.generateReply(canonicalUser, historyForLLM, false);
+      const sendResult = await this.ig.sendDM(canonicalUser, replyText, next.username);
 
       if (sendResult.blocked) {
-        this.store.markBlocked(next.username);
+        this.store.markBlocked(canonicalUser);
         continue;
       }
       if (sendResult.rateLimited) {
@@ -291,7 +297,7 @@ export class ConversationOrchestrator {
         break;
       }
       if (!sendResult.ok) {
-        this.log(`Yanıt hatası (@${next.username}): ${sendResult.error}`);
+        this.log(`Yanıt hatası (@${canonicalUser}): ${sendResult.error}`);
         continue;
       }
 
@@ -299,7 +305,7 @@ export class ConversationOrchestrator {
       record.lastMessageAt = Date.now();
       this.store.upsertContact(record);
       this.limiter.record("replies");
-      this.log(`Yanıtlandı -> @${next.username} (kuyruk: ${this.replyQueue.length})`);
+      this.log(`Yanıtlandı -> @${canonicalUser} (kuyruk: ${this.replyQueue.length})`);
     }
   }
 

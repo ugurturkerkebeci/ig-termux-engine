@@ -1,7 +1,8 @@
-// src/ig/client.ts — Pure Node.js Instagram Web API client for Termux (Cookie / Interactive Login)
+// src/ig/client.ts — Termux Chromium (playwright-core) Instagram client with interactive login & checkpoint support
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { chromium, BrowserContext, Page } from "playwright-core";
 
 export interface InboxThread {
   threadId: string;
@@ -23,10 +24,6 @@ export interface SendDMResult {
   rateLimited?: boolean;
   error?: string;
 }
-
-const UA =
-  "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
-const IG_APP_ID = "936619743392459";
 
 function askQuestion(prompt: string, hidden = false): Promise<string> {
   return new Promise((resolve) => {
@@ -59,332 +56,368 @@ function askQuestion(prompt: string, hidden = false): Promise<string> {
   });
 }
 
+function findChromiumExecutable(): string | undefined {
+  if (process.env.CHROMIUM_PATH && fs.existsSync(process.env.CHROMIUM_PATH)) {
+    return process.env.CHROMIUM_PATH;
+  }
+  const candidates = [
+    "/data/data/com.termux/files/usr/bin/chromium",
+    "/data/data/com.termux/files/usr/bin/chromium-browser",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+  ];
+  return candidates.find((p) => fs.existsSync(p));
+}
+
 export class TermuxInstagramClient {
-  private sessionid = "";
-  private csrftoken = "";
-  private ownUserId = "";
+  private context: BrowserContext | null = null;
+  private dmPage: Page | null = null;
+  private profilePage: Page | null = null;
   private ownUsername = "";
 
   constructor(private readonly sessionFilePath: string) {}
 
   async init(): Promise<void> {
-    const absPath = path.resolve(this.sessionFilePath);
-    if (fs.existsSync(absPath)) {
-      try {
-        const saved = JSON.parse(fs.readFileSync(absPath, "utf-8"));
-        if (saved.sessionid && saved.csrftoken) {
-          this.sessionid = saved.sessionid;
-          this.csrftoken = saved.csrftoken;
-          this.ownUserId = saved.ownUserId || "";
-          this.ownUsername = saved.ownUsername || "";
-          if (await this.verifySession()) {
-            console.log(`[IG] Kayıtlı oturum doğrulandı: @${this.ownUsername}`);
-            return;
-          }
-        }
-      } catch {
-        // fall through to login
-      }
+    const profileDir = path.resolve(path.dirname(this.sessionFilePath), "browser-profile");
+    const executablePath = findChromiumExecutable();
+
+    this.context = await chromium.launchPersistentContext(profileDir, {
+      ...(executablePath ? { executablePath } : { channel: "chrome" }),
+      headless: process.env.HEADLESS !== "false",
+      viewport: { width: 1366, height: 860 },
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      ignoreDefaultArgs: ["--enable-automation"],
+    });
+
+    const pages = this.context.pages();
+    this.dmPage = pages[0] ?? (await this.context.newPage());
+    this.profilePage = pages[1] ?? (await this.context.newPage());
+
+    await this.dmPage.goto("https://www.instagram.com/direct/inbox/", { waitUntil: "domcontentloaded" });
+    await this.dmPage.waitForTimeout(3000);
+
+    if (this.dmPage.url().includes("/accounts/login")) {
+      await this.interactiveLogin();
     }
 
-    await this.interactiveLogin();
+    this.ownUsername = await this.detectOwnUsername();
+    console.log(`[IG] Tarayıcı oturumu hazır${this.ownUsername ? `: @${this.ownUsername}` : ""}`);
   }
 
-  private async verifySession(): Promise<boolean> {
-    try {
-      const res = await this.apiGet("/api/v1/accounts/current_user/?edit=true");
-      if (res?.user?.username) {
-        this.ownUsername = res.user.username;
-        this.ownUserId = String(res.user.pk);
-        return true;
-      }
-    } catch {
-      // invalid session
-    }
-    return false;
+  private async detectOwnUsername(): Promise<string> {
+    if (!this.dmPage) return "";
+    return this.dmPage.evaluate(() => {
+      const link = document.querySelector('nav a[href^="/"] img[alt*="profile" i], nav a[href^="/"] img[alt*="profil" i]')
+        ?.closest("a")
+        ?.getAttribute("href") || "";
+      const m = link.match(/^\/([a-zA-Z0-9._]{2,30})\/$/);
+      return m ? m[1] : "";
+    });
   }
 
   private async interactiveLogin(): Promise<void> {
-    console.log("\n=== Instagram Girişi (Termux) ===");
+    if (!this.context || !this.dmPage) return;
+
+    console.log("\n=== Instagram Girişi (Termux Chromium) ===");
     console.log("1) Kullanıcı Adı + Şifre ile Giriş");
-    console.log("2) Tarayıcı Session ID (Çerez) ile Giriş [En Stabil]");
+    console.log("2) Tarayıcı Session ID (Çerez) ile Giriş");
     const mode = await askQuestion("Seçiminiz (1 veya 2): ");
 
     if (mode === "2") {
-      await this.loginWithSessionId();
+      const sid = await askQuestion("Instagram sessionid çerezini yapıştırın: ");
+      const rawSid = sid.replace(/^sessionid=/, "").trim();
+      await this.context.addCookies([
+        {
+          name: "sessionid",
+          value: rawSid,
+          domain: ".instagram.com",
+          path: "/",
+          httpOnly: true,
+          secure: true,
+        },
+      ]);
+      await this.dmPage.goto("https://www.instagram.com/direct/inbox/", { waitUntil: "domcontentloaded" });
+      await this.dmPage.waitForTimeout(3000);
+      if (this.dmPage.url().includes("/accounts/login")) {
+        throw new Error("Session ID geçersiz veya süresi dolmuş.");
+      }
       return;
     }
 
     const username = await askQuestion("Kullanıcı Adı: ");
     const password = await askQuestion("Şifre: ", true);
 
-    const r1 = await fetch("https://www.instagram.com/accounts/login/", {
-      headers: { "User-Agent": UA, Accept: "text/html" },
-    });
-    const html = await r1.text();
-    const cookies1 = r1.headers.getSetCookie?.() || [];
-    let csrf = cookies1.map((c) => c.split(";")[0]).find((c) => c.startsWith("csrftoken="))?.split("=")[1] || "";
-    if (!csrf) {
-      const m = html.match(/"csrf_token":"([^"]+)"/);
-      csrf = m ? m[1] : "";
+    await this.dmPage.fill('input[name="username"]', username);
+    await this.dmPage.fill('input[name="password"]', password);
+    await this.dmPage.click('button[type="submit"]');
+    await this.dmPage.waitForTimeout(5000);
+
+    // Handle challenge / verification (WhatsApp / SMS / Email / Try Another Way)
+    if (!this.dmPage.url().includes("/direct/") && !this.dmPage.url().endsWith("instagram.com/")) {
+      const tryAnother = this.dmPage.getByText(/Başka bir yol dene|Try another way/i).first();
+      if ((await tryAnother.count()) > 0) {
+        await tryAnother.click();
+        await this.dmPage.waitForTimeout(1500);
+      }
+
+      const waOrSms = this.dmPage.getByText(/WhatsApp|SMS|Kısa mesaj/i).first();
+      if ((await waOrSms.count()) > 0) {
+        await waOrSms.click();
+        await this.dmPage.waitForTimeout(1000);
+        const sendBtn = this.dmPage.locator('button[type="submit"], button:has-text("Devam"), button:has-text("Continue"), button:has-text("Gönder"), button:has-text("Send")').first();
+        if ((await sendBtn.count()) > 0) {
+          await sendBtn.click();
+          await this.dmPage.waitForTimeout(2000);
+        }
+      }
+
+      const codeInput = this.dmPage.locator('input[name="verificationCode"], input[name="security_code"], input[type="tel"], input[type="text"]').first();
+      if ((await codeInput.count()) > 0) {
+        const code = await askQuestion("WhatsApp / SMS / E-posta ile gelen doğrulama kodunu girin: ");
+        await codeInput.fill(code);
+        const confirmBtn = this.dmPage.locator('button[type="submit"], button:has-text("Onayla"), button:has-text("Confirm"), button:has-text("Devam"), button:has-text("Continue")').first();
+        if ((await confirmBtn.count()) > 0) {
+          await confirmBtn.click();
+          await this.dmPage.waitForTimeout(4000);
+        }
+      }
     }
 
-    const ts = Math.floor(Date.now() / 1000);
-    const form = new URLSearchParams({
-      enc_password: `#PWD_INSTAGRAM_BROWSER:0:${ts}:${password}`,
-      username,
-      queryParams: "{}",
-      optIntoOneTap: "false",
-    });
-
-    const r2 = await fetch("https://www.instagram.com/api/v1/web/accounts/login/ajax/", {
-      method: "POST",
-      headers: {
-        "User-Agent": UA,
-        "X-IG-App-ID": IG_APP_ID,
-        "X-CSRFToken": csrf,
-        "X-Requested-With": "XMLHttpRequest",
-        "Content-Type": "application/x-www-form-urlencoded",
-        Cookie: cookies1.map((c) => c.split(";")[0]).join("; ") || `csrftoken=${csrf}`,
-        Referer: "https://www.instagram.com/accounts/login/",
-        Origin: "https://www.instagram.com",
-      },
-      body: form.toString(),
-    });
-
-    const data = (await r2.json().catch(() => ({}))) as {
-      authenticated?: boolean;
-      userId?: string;
-      message?: string;
-      error_type?: string;
-    };
-    const cookies2 = r2.headers.getSetCookie?.() || [];
-    const sid = cookies2.map((c) => c.split(";")[0]).find((c) => c.startsWith("sessionid="))?.split("=")[1] || "";
-
-    if (data.authenticated && sid) {
-      this.sessionid = decodeURIComponent(sid);
-      this.csrftoken = csrf;
-      this.ownUserId = data.userId || "";
-      this.ownUsername = username;
-      await this.verifySession();
-      this.saveSession();
-      console.log(`[IG] Giriş başarılı: @${this.ownUsername}\n`);
-      return;
+    await this.dmPage.goto("https://www.instagram.com/direct/inbox/", { waitUntil: "domcontentloaded" });
+    await this.dmPage.waitForTimeout(3000);
+    if (this.dmPage.url().includes("/accounts/login")) {
+      throw new Error("Giriş tamamlanamadı. Session ID (Seçenek 2) ile tekrar deneyin.");
     }
-
-    console.log(`\n[IG] Doğrudan şifreli giriş Instagram güvenlik duvarına takıldı (${data.error_type || data.message || r2.status}).`);
-    console.log("Tarayıcıdan Instagram'a girip 'sessionid' çerezini kopyalayarak devam edebilirsin.");
-    await this.loginWithSessionId();
-  }
-
-  private async loginWithSessionId(): Promise<void> {
-    const sid = await askQuestion("Instagram sessionid çerezini yapıştırın: ");
-    this.sessionid = sid.replace(/^sessionid=/, "").trim();
-    this.ownUserId = this.sessionid.split(/%3A|:/)[0] || "";
-
-    const r1 = await fetch("https://www.instagram.com/", {
-      headers: { "User-Agent": UA, Cookie: `sessionid=${this.sessionid}` },
-    });
-    const html = await r1.text();
-    const cookies = r1.headers.getSetCookie?.() || [];
-    let csrf = cookies.map((c) => c.split(";")[0]).find((c) => c.startsWith("csrftoken="))?.split("=")[1] || "";
-    if (!csrf) {
-      const m = html.match(/"csrf_token":"([^"]+)"/);
-      csrf = m ? m[1] : "missing";
-    }
-    this.csrftoken = csrf;
-
-    const ok = await this.verifySession();
-    if (!ok) {
-      throw new Error("Geçersiz veya süresi dolmuş sessionid.");
-    }
-    this.saveSession();
-    console.log(`[IG] Oturum doğrulandı: @${this.ownUsername}\n`);
-  }
-
-  private saveSession(): void {
-    const absPath = path.resolve(this.sessionFilePath);
-    const dir = path.dirname(absPath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(
-      absPath,
-      JSON.stringify(
-        {
-          sessionid: this.sessionid,
-          csrftoken: this.csrftoken,
-          ownUserId: this.ownUserId,
-          ownUsername: this.ownUsername,
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-  }
-
-  private headers(): Record<string, string> {
-    return {
-      "User-Agent": UA,
-      "X-IG-App-ID": IG_APP_ID,
-      "X-CSRFToken": this.csrftoken,
-      "X-Requested-With": "XMLHttpRequest",
-      "Sec-Fetch-Site": "same-origin",
-      "Sec-Fetch-Mode": "cors",
-      "Sec-Fetch-Dest": "empty",
-      Cookie: `sessionid=${this.sessionid}; csrftoken=${this.csrftoken}; ds_user_id=${this.ownUserId}`,
-      Referer: "https://www.instagram.com/",
-      Origin: "https://www.instagram.com",
-    };
-  }
-
-  private async apiGet(endpoint: string): Promise<any> {
-    const res = await fetch(`https://www.instagram.com${endpoint}`, { headers: this.headers() });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
-  }
-
-  private async apiPost(endpoint: string, params: Record<string, string>): Promise<any> {
-    const res = await fetch(`https://www.instagram.com${endpoint}`, {
-      method: "POST",
-      headers: { ...this.headers(), "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams(params).toString(),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error((data as { message?: string }).message || `HTTP ${res.status}`);
-    return data;
   }
 
   async getInbox(): Promise<InboxThread[]> {
-    const data = await this.apiGet("/api/v1/direct_v2/inbox/?limit=20");
-    const threads = data?.inbox?.threads || [];
-    return threads.map((t: any) => {
-      const otherUser = t.users?.[0];
-      const lastItem = t.last_permanent_item;
-      const fromMe = String(lastItem?.user_id || "") === this.ownUserId;
-      const text =
-        lastItem?.text ||
-        (lastItem?.item_type === "media" ? "[Fotoğraf gönderdi]" : "");
-      return {
-        threadId: t.thread_id,
-        username: otherUser?.username || t.thread_title || t.thread_id,
-        unread: t.read_state === 1 || !fromMe,
-        lastMessageText: text,
-        lastMessageFromMe: fromMe,
-      };
+    if (!this.dmPage) return [];
+    if (!this.dmPage.url().includes("/direct/")) {
+      await this.dmPage.goto("https://www.instagram.com/direct/inbox/", { waitUntil: "domcontentloaded" });
+      await this.dmPage.waitForTimeout(2000);
+    }
+
+    return this.dmPage.evaluate(() => {
+      const ignored = new Set(["mesajlar", "messages", "i̇stekler", "istekler", "requests", "primary", "general", "birincil", "genel", "notun", "your note", "note", "yenilikler...", "what's new"]);
+      const items = Array.from(document.querySelectorAll('[role="listitem"], [role="button"]'));
+      return items
+        .filter((el) => {
+          const rect = el.getBoundingClientRect();
+          return rect.top > 260 && rect.left < 420 && rect.height >= 52;
+        })
+        .slice(0, 20)
+        .map((el, idx) => {
+          const text = (el as HTMLElement).innerText || "";
+          const lines = text.split("\n").map((s) => s.trim()).filter(Boolean);
+          const username = lines[0] || "";
+          const lastMsg = lines[1] || "";
+          const hasUnreadDot =
+            el.querySelector('[aria-label*="Unread" i], [aria-label*="Okunmamış" i]') !== null ||
+            /yeni mesaj|new message/i.test(text);
+          return {
+            threadId: `thread_${idx}`,
+            username,
+            unread: hasUnreadDot,
+            lastMessageText: lastMsg,
+            lastMessageFromMe: lastMsg.startsWith("You:") || lastMsg.startsWith("Sen:"),
+          };
+        })
+        .filter(
+          (t) =>
+            t.username &&
+            !ignored.has(t.username.toLowerCase()) &&
+            !/^(yazıyor|typing)\.{0,3}$/i.test(t.lastMessageText)
+        );
     });
   }
 
-  async readThread(threadId: string): Promise<ThreadMessage[]> {
-    const data = await this.apiGet(`/api/v1/direct_v2/threads/${threadId}/?limit=15`);
-    const items = (data?.thread?.items || []).slice(0, 15).reverse();
-    const out: ThreadMessage[] = [];
+  async readThread(threadName: string): Promise<{ realUsername?: string; messages: ThreadMessage[] }> {
+    if (!this.dmPage) return { messages: [] };
+    if (!this.dmPage.url().includes("/direct/")) {
+      await this.dmPage.goto("https://www.instagram.com/direct/inbox/", { waitUntil: "domcontentloaded" });
+      await this.dmPage.waitForTimeout(2000);
+    }
 
-    for (const item of items) {
-      const isMe = String(item.user_id) === this.ownUserId;
-      let imageUrl: string | undefined;
-      const mediaUrl = item.media?.image_versions2?.candidates?.[0]?.url;
+    const item = this.dmPage.locator('[role="listitem"], [role="button"]').filter({ hasText: threadName }).first();
+    if ((await item.count()) > 0) {
+      await item.click();
+      await this.dmPage.waitForTimeout(1500);
+    }
 
-      if (mediaUrl && !isMe) {
-        try {
-          const resp = await fetch(mediaUrl);
-          if (resp.ok) {
-            const buf = Buffer.from(await resp.arrayBuffer());
-            imageUrl = `data:image/jpeg;base64,${buf.toString("base64")}`;
-          }
-        } catch {
-          // ignore
+    const result = await this.dmPage.evaluate(() => {
+      const headerLink = Array.from(document.querySelectorAll('a[href^="/"]')).find((a) => {
+        const r = a.getBoundingClientRect();
+        const href = a.getAttribute("href") || "";
+        return r.top < 140 && r.left > 400 && /^\/[a-zA-Z0-9._]{2,30}\/$/.test(href);
+      });
+      const realUsername = headerLink?.getAttribute("href")?.replace(/\//g, "") || undefined;
+
+      const rows = Array.from(document.querySelectorAll('[role="row"], [data-testid="message-container"]')).slice(-15);
+      const out: Array<{ role: "user" | "assistant"; content: string; hasImage?: boolean }> = [];
+
+      for (const r of rows) {
+        const bubble = (r.querySelector('div[dir="auto"], span[dir="auto"]') as HTMLElement) || (r as HTMLElement);
+        const text = (r as HTMLElement).innerText?.trim() || "";
+        const img = Array.from(r.querySelectorAll("img")).find((i) => {
+          const ir = i.getBoundingClientRect();
+          return ir.width > 64 && ir.height > 64;
+        });
+
+        const rect = (img || bubble).getBoundingClientRect();
+        const centerX = rect.left + rect.width / 2;
+        const isMe = centerX > window.innerWidth * 0.65;
+
+        if ((text.length > 0 && !/^(yazıyor|typing|görüldü|seen)/i.test(text)) || img) {
+          out.push({ role: isMe ? "assistant" : "user", content: text, hasImage: Boolean(img) });
         }
       }
+      return { realUsername, messages: out };
+    });
 
-      const content = item.text || (imageUrl ? "Kullanıcı bu görseli gönderdi." : "");
-      if (content || imageUrl) {
-        out.push({ role: isMe ? "assistant" : "user", content, imageUrl });
+    const finalMessages: ThreadMessage[] = result.messages;
+    const lastUserWithImg = [...finalMessages].reverse().find((m) => m.role === "user" && (m as { hasImage?: boolean }).hasImage);
+    if (lastUserWithImg) {
+      const imgs = this.dmPage.locator('[role="row"] img, [data-testid="message-container"] img');
+      const count = await imgs.count();
+      for (let i = count - 1; i >= 0; i--) {
+        const el = imgs.nth(i);
+        if (!(await el.isVisible())) continue;
+        const alt = (await el.getAttribute("alt")) || "";
+        if (/profile|profil/i.test(alt)) continue;
+        const box = await el.boundingBox();
+        if (box && box.width > 50 && box.height > 50 && box.x < 800) {
+          try {
+            const buf = await el.screenshot({ type: "jpeg", quality: 85 });
+            if (buf.length > 500) {
+              lastUserWithImg.imageUrl = `data:image/jpeg;base64,${buf.toString("base64")}`;
+            }
+            break;
+          } catch {
+            // ignore
+          }
+        }
       }
     }
-    return out;
+
+    return { realUsername: result.realUsername, messages: finalMessages };
   }
 
-  private async getUserId(username: string): Promise<string> {
-    const data = await this.apiGet(`/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`);
-    const id = data?.data?.user?.id;
-    if (!id) throw new Error(`Kullanıcı bulunamadı: @${username}`);
-    return String(id);
-  }
+  async sendDM(username: string, message: string, threadName?: string): Promise<SendDMResult> {
+    if (!this.dmPage) return { ok: false, error: "DM sekmesi hazır değil" };
+    if (!this.dmPage.url().includes("/direct/")) {
+      await this.dmPage.goto("https://www.instagram.com/direct/inbox/", { waitUntil: "domcontentloaded" });
+      await this.dmPage.waitForTimeout(2000);
+    }
 
-  async sendDM(username: string, message: string, threadId?: string): Promise<SendDMResult> {
+    if (threadName) {
+      const item = this.dmPage.locator('[role="listitem"], [role="button"]').filter({ hasText: threadName }).first();
+      if ((await item.count()) > 0) {
+        await item.click();
+        await this.dmPage.waitForTimeout(800);
+      }
+    } else {
+      const newMsgBtn = this.dmPage
+        .locator('[role="button"]:has(svg[aria-label*="Yeni mesaj" i]), [role="button"]:has(svg[aria-label*="New message" i]), [aria-label*="Yeni mesaj" i], [aria-label*="New message" i]')
+        .first();
+      if ((await newMsgBtn.count()) === 0) {
+        return { ok: false, error: "Yeni mesaj butonu bulunamadı" };
+      }
+      await newMsgBtn.click();
+      await this.dmPage.waitForTimeout(1000);
+
+      const searchInput = this.dmPage.locator('[role="dialog"] input[name="queryBox"], [role="dialog"] input[placeholder*="Ara"], [role="dialog"] input[placeholder*="Search"]').first();
+      await searchInput.fill(username);
+      await this.dmPage.waitForTimeout(1800);
+
+      const userOption = this.dmPage.locator('[role="dialog"]').getByText(username, { exact: false }).first();
+      if ((await userOption.count()) === 0) {
+        return { ok: false, error: `@${username} bulunamadı` };
+      }
+      await userOption.click({ force: true });
+      await this.dmPage.waitForTimeout(600);
+
+      const chatBtn = this.dmPage.locator('[role="dialog"] button, [role="dialog"] [role="button"]').filter({ hasText: /^(Chat|Sohbet|İleri|Next)$/i }).first();
+      if ((await chatBtn.count()) > 0) await chatBtn.click();
+    }
+
+    const input = this.dmPage.locator('div[role="textbox"][contenteditable="true"], textarea[placeholder*="Message"], textarea[placeholder*="Mesaj"]').last();
     try {
-      let targetThreadId = threadId;
-      if (!targetThreadId) {
-        const userId = await this.getUserId(username);
-        const created = await this.apiPost("/api/v1/direct_v2/create_group_thread/", {
-          recipient_users: JSON.stringify([userId]),
-        });
-        targetThreadId = created?.thread_id;
-      }
-      if (!targetThreadId) return { ok: false, error: "Sohbet ID oluşturulamadı" };
-
-      await this.apiPost("/api/v1/direct_v2/threads/broadcast/text/", {
-        thread_ids: JSON.stringify([targetThreadId]),
-        text: message,
-        action: "send_item",
-      });
-      return { ok: true };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/feedback_required|spam|rate|limit|429/i.test(msg)) {
-        return { ok: false, rateLimited: true, error: msg };
-      }
-      if (/not found|blocked|restrict|cannot message|404/i.test(msg)) {
-        return { ok: false, blocked: true, error: msg };
-      }
-      return { ok: false, error: msg };
+      await input.waitFor({ state: "visible", timeout: 10000 });
+    } catch {
+      return { ok: false, error: "DM input box not found" };
     }
+
+    await input.click();
+    await this.dmPage.waitForTimeout(400);
+    await this.dmPage.keyboard.type(message, { delay: 75 });
+    await this.dmPage.waitForTimeout(400);
+    await this.dmPage.keyboard.press("Enter");
+    await this.dmPage.waitForTimeout(1000);
+    return { ok: true };
   }
 
   async discoverUsers(limit = 5): Promise<string[]> {
-    try {
-      const data = await this.apiGet("/api/v1/discover/ayml/");
-      const groups = data?.suggested_users?.suggestions || [];
-      const names: string[] = [];
-      for (const s of groups) {
-        const u = s?.user?.username;
-        if (u && u.toLowerCase() !== this.ownUsername.toLowerCase()) {
-          names.push(u);
-          if (names.length >= limit) break;
+    if (!this.profilePage) return [];
+    await this.profilePage.goto("https://www.instagram.com/explore/people/", { waitUntil: "domcontentloaded" });
+    await this.profilePage.waitForTimeout(2500);
+    return this.profilePage.evaluate(
+      ({ max, own }) => {
+        const links = Array.from(document.querySelectorAll('main a[href^="/"]'));
+        const names = new Set<string>();
+        for (const a of links) {
+          const href = a.getAttribute("href") || "";
+          const m = href.match(/^\/([a-zA-Z0-9._]{2,30})\/$/);
+          if (m && !["explore", "direct", "accounts", "reels"].includes(m[1]) && m[1].toLowerCase() !== own.toLowerCase()) {
+            names.add(m[1]);
+            if (names.size >= max) break;
+          }
         }
-      }
-      return names;
-    } catch {
-      return [];
-    }
+        return Array.from(names);
+      },
+      { max: limit, own: this.ownUsername }
+    );
   }
 
   async checkBlockStatus(username: string): Promise<{ blocked: boolean }> {
-    try {
-      await this.getUserId(username);
-      return { blocked: false };
-    } catch {
-      return { blocked: true };
-    }
+    if (!this.profilePage) return { blocked: false };
+    await this.profilePage.goto(`https://www.instagram.com/${username}/`, { waitUntil: "domcontentloaded" });
+    await this.profilePage.waitForTimeout(2000);
+    const blocked = await this.profilePage.evaluate(() => {
+      const body = document.body.innerText.toLowerCase();
+      return (
+        body.includes("sorry, this page isn't available") ||
+        body.includes("üzgünüz, bu sayfaya ulaşılamıyor") ||
+        body.includes("user not found")
+      );
+    });
+    return { blocked };
   }
 
   async followUser(username: string): Promise<{ ok: boolean; error?: string }> {
-    try {
-      const id = await this.getUserId(username);
-      await this.apiPost(`/api/v1/friendships/create/${id}/`, {});
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
+    if (!this.profilePage) return { ok: false, error: "Profil sekmesi hazır değil" };
+    await this.profilePage.goto(`https://www.instagram.com/${username}/`, { waitUntil: "domcontentloaded" });
+    await this.profilePage.waitForTimeout(2000);
+    const followBtn = this.profilePage.locator('button:has-text("Follow"), button:has-text("Takip Et")').first();
+    if ((await followBtn.count()) === 0) return { ok: false, error: "Takip butonu bulunamadı" };
+    await followBtn.click();
+    await this.profilePage.waitForTimeout(1200);
+    return { ok: true };
   }
 
   async unfollowUser(username: string): Promise<{ ok: boolean; error?: string }> {
-    try {
-      const id = await this.getUserId(username);
-      await this.apiPost(`/api/v1/friendships/destroy/${id}/`, {});
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    if (!this.profilePage) return { ok: false, error: "Profil sekmesi hazır değil" };
+    await this.profilePage.goto(`https://www.instagram.com/${username}/`, { waitUntil: "domcontentloaded" });
+    await this.profilePage.waitForTimeout(2000);
+    const followingBtn = this.profilePage.locator('button, div[role="button"]').filter({ hasText: /^(Following|Takiptesin|Requested|İstek Gönderildi)/i }).first();
+    if ((await followingBtn.count()) === 0) return { ok: false, error: "Kullanıcı takip edilmiyor" };
+    await followingBtn.click();
+    await this.profilePage.waitForTimeout(1000);
+    const confirmBtn = this.profilePage.locator('[role="dialog"] button, [role="dialog"] div[role="button"], button, div[role="button"]').filter({ hasText: /^(Unfollow|Takibi Bırak)$/i }).first();
+    if ((await confirmBtn.count()) > 0) {
+      await confirmBtn.click();
+      await this.profilePage.waitForTimeout(1000);
     }
+    return { ok: true };
   }
 }
