@@ -179,14 +179,20 @@ export class TermuxInstagramClient {
 
   private async loginWithSessionId(): Promise<void> {
     const sid = await askQuestion("Instagram sessionid çerezini yapıştırın: ");
-    this.sessionid = decodeURIComponent(sid.replace(/^sessionid=/, "").trim());
+    this.sessionid = sid.replace(/^sessionid=/, "").trim();
+    this.ownUserId = this.sessionid.split(/%3A|:/)[0] || "";
 
     const r1 = await fetch("https://www.instagram.com/", {
       headers: { "User-Agent": UA, Cookie: `sessionid=${this.sessionid}` },
     });
+    const html = await r1.text();
     const cookies = r1.headers.getSetCookie?.() || [];
-    this.csrftoken =
-      cookies.map((c) => c.split(";")[0]).find((c) => c.startsWith("csrftoken="))?.split("=")[1] || "missing";
+    let csrf = cookies.map((c) => c.split(";")[0]).find((c) => c.startsWith("csrftoken="))?.split("=")[1] || "";
+    if (!csrf) {
+      const m = html.match(/"csrf_token":"([^"]+)"/);
+      csrf = m ? m[1] : "missing";
+    }
+    this.csrftoken = csrf;
 
     const ok = await this.verifySession();
     if (!ok) {
@@ -222,6 +228,9 @@ export class TermuxInstagramClient {
       "X-IG-App-ID": IG_APP_ID,
       "X-CSRFToken": this.csrftoken,
       "X-Requested-With": "XMLHttpRequest",
+      "Sec-Fetch-Site": "same-origin",
+      "Sec-Fetch-Mode": "cors",
+      "Sec-Fetch-Dest": "empty",
       Cookie: `sessionid=${this.sessionid}; csrftoken=${this.csrftoken}; ds_user_id=${this.ownUserId}`,
       Referer: "https://www.instagram.com/",
       Origin: "https://www.instagram.com",
