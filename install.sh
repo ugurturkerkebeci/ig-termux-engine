@@ -6,8 +6,9 @@ echo "  IG Termux Engine (Chromium) Kurulumu"
 echo "========================================="
 
 pkg update -y
-pkg install -y tur-repo
-pkg install -y nodejs-lts chromium
+pkg install -y x11-repo tur-repo
+pkg update -y
+pkg install -y nodejs-lts chromium || pkg install -y nodejs chromium
 
 echo "[1/3] Bagimliliklar yukleniyor..."
 npm install
