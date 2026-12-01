@@ -1,12 +1,7 @@
-// src/ig/client.ts — Termux-native Instagram client with interactive login & email/2FA checkpoint
+// src/ig/client.ts — Pure Node.js Instagram Web API client for Termux (Cookie / Interactive Login)
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-import {
-  IgApiClient,
-  IgCheckpointError,
-  IgLoginTwoFactorRequiredError,
-} from "instagram-private-api";
 
 export interface InboxThread {
   threadId: string;
@@ -29,6 +24,10 @@ export interface SendDMResult {
   error?: string;
 }
 
+const UA =
+  "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+const IG_APP_ID = "936619743392459";
+
 function askQuestion(prompt: string, hidden = false): Promise<string> {
   return new Promise((resolve) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -39,7 +38,6 @@ function askQuestion(prompt: string, hidden = false): Promise<string> {
       });
       return;
     }
-    // Masked password input
     process.stdout.write(prompt);
     const stdin = process.stdin;
     const onData = (charBuf: Buffer) => {
@@ -62,7 +60,8 @@ function askQuestion(prompt: string, hidden = false): Promise<string> {
 }
 
 export class TermuxInstagramClient {
-  private ig = new IgApiClient();
+  private sessionid = "";
+  private csrftoken = "";
   private ownUserId = "";
   private ownUsername = "";
 
@@ -73,108 +72,184 @@ export class TermuxInstagramClient {
     if (fs.existsSync(absPath)) {
       try {
         const saved = JSON.parse(fs.readFileSync(absPath, "utf-8"));
-        if (saved.username && saved.state) {
-          this.ig.state.generateDevice(saved.username);
-          await this.ig.state.deserialize(saved.state);
-          const user = await this.ig.account.currentUser();
-          this.ownUserId = String(user.pk);
-          this.ownUsername = user.username;
-          console.log(`[IG] Kayıtlı oturum yüklendi: @${this.ownUsername}`);
-          return;
+        if (saved.sessionid && saved.csrftoken) {
+          this.sessionid = saved.sessionid;
+          this.csrftoken = saved.csrftoken;
+          this.ownUserId = saved.ownUserId || "";
+          this.ownUsername = saved.ownUsername || "";
+          if (await this.verifySession()) {
+            console.log(`[IG] Kayıtlı oturum doğrulandı: @${this.ownUsername}`);
+            return;
+          }
         }
       } catch {
-        console.log("[IG] Kayıtlı oturum geçersiz, yeniden giriş yapılacak.");
+        // fall through to login
       }
     }
 
     await this.interactiveLogin();
   }
 
+  private async verifySession(): Promise<boolean> {
+    try {
+      const res = await this.apiGet("/api/v1/accounts/current_user/?edit=true");
+      if (res?.user?.username) {
+        this.ownUsername = res.user.username;
+        this.ownUserId = String(res.user.pk);
+        return true;
+      }
+    } catch {
+      // invalid session
+    }
+    return false;
+  }
+
   private async interactiveLogin(): Promise<void> {
-    console.log("\n=== Instagram Girişi ===");
+    console.log("\n=== Instagram Girişi (Termux) ===");
+    console.log("1) Kullanıcı Adı + Şifre ile Giriş");
+    console.log("2) Tarayıcı Session ID (Çerez) ile Giriş [En Stabil]");
+    const mode = await askQuestion("Seçiminiz (1 veya 2): ");
+
+    if (mode === "2") {
+      await this.loginWithSessionId();
+      return;
+    }
+
     const username = await askQuestion("Kullanıcı Adı: ");
     const password = await askQuestion("Şifre: ", true);
 
-    this.ig.state.generateDevice(username);
-    await this.ig.simulate.preLoginFlow().catch(() => {});
-
-    try {
-      const loggedIn = await this.ig.account.login(username, password);
-      this.ownUserId = String(loggedIn.pk);
-      this.ownUsername = loggedIn.username;
-    } catch (err) {
-      if (err instanceof IgCheckpointError) {
-        console.log("\n[IG] Güvenlik doğrulaması (Checkpoint) istendi!");
-        await this.ig.challenge.auto(true).catch(() => {});
-        const state = await this.ig.challenge.state().catch(() => null) as {
-          step_name?: string;
-          step_data?: { choice?: string; phone_number?: string; email?: string };
-        } | null;
-
-        if (state?.step_name === "select_verify_method") {
-          // Prefer WhatsApp ("2") -> SMS ("0") -> Email ("1")
-          const preferred = state.step_data?.phone_number ? "0" : "1";
-          console.log("[IG] Alternatif doğrulama yöntemi seçiliyor (WhatsApp / SMS)...");
-          await this.ig.challenge.selectVerifyMethod("2").catch(async () => {
-            await this.ig.challenge.selectVerifyMethod(preferred).catch(() => {});
-          });
-        }
-
-        const code = await askQuestion("WhatsApp / SMS / E-posta ile gelen doğrulama kodunu girin: ");
-        await this.ig.challenge.sendSecurityCode(code);
-        const user = await this.ig.account.currentUser();
-        this.ownUserId = String(user.pk);
-        this.ownUsername = user.username;
-      } else if (err instanceof IgLoginTwoFactorRequiredError) {
-        console.log("\n[IG] İki faktörlü doğrulama (2FA) istendi!");
-        const info = err.response.body.two_factor_info as {
-          two_factor_identifier: string;
-          totp_two_factor_on?: boolean;
-          whatsapp_two_factor_on?: boolean;
-          sms_two_factor_on?: boolean;
-        };
-        const verificationMethod = info.whatsapp_two_factor_on
-          ? "4"
-          : info.sms_two_factor_on
-            ? "1"
-            : info.totp_two_factor_on
-              ? "0"
-              : "1";
-        console.log(`[IG] Doğrulama yöntemi: ${info.whatsapp_two_factor_on ? "WhatsApp" : info.sms_two_factor_on ? "SMS" : "2FA"}`);
-        const code = await askQuestion("Gelen 2FA / WhatsApp / SMS kodunu girin: ");
-        const loggedIn = await this.ig.account.twoFactorLogin({
-          username,
-          verificationCode: code,
-          twoFactorIdentifier: info.two_factor_identifier,
-          verificationMethod,
-          trustThisDevice: "1",
-        });
-        this.ownUserId = String(loggedIn.pk);
-        this.ownUsername = loggedIn.username;
-      } else {
-        throw err;
-      }
+    const r1 = await fetch("https://www.instagram.com/accounts/login/", {
+      headers: { "User-Agent": UA, Accept: "text/html" },
+    });
+    const html = await r1.text();
+    const cookies1 = r1.headers.getSetCookie?.() || [];
+    let csrf = cookies1.map((c) => c.split(";")[0]).find((c) => c.startsWith("csrftoken="))?.split("=")[1] || "";
+    if (!csrf) {
+      const m = html.match(/"csrf_token":"([^"]+)"/);
+      csrf = m ? m[1] : "";
     }
 
-    await this.ig.simulate.postLoginFlow().catch(() => {});
-    await this.saveSession(this.ownUsername);
-    console.log(`[IG] Giriş başarılı: @${this.ownUsername}\n`);
+    const ts = Math.floor(Date.now() / 1000);
+    const form = new URLSearchParams({
+      enc_password: `#PWD_INSTAGRAM_BROWSER:0:${ts}:${password}`,
+      username,
+      queryParams: "{}",
+      optIntoOneTap: "false",
+    });
+
+    const r2 = await fetch("https://www.instagram.com/api/v1/web/accounts/login/ajax/", {
+      method: "POST",
+      headers: {
+        "User-Agent": UA,
+        "X-IG-App-ID": IG_APP_ID,
+        "X-CSRFToken": csrf,
+        "X-Requested-With": "XMLHttpRequest",
+        "Content-Type": "application/x-www-form-urlencoded",
+        Cookie: cookies1.map((c) => c.split(";")[0]).join("; ") || `csrftoken=${csrf}`,
+        Referer: "https://www.instagram.com/accounts/login/",
+        Origin: "https://www.instagram.com",
+      },
+      body: form.toString(),
+    });
+
+    const data = (await r2.json().catch(() => ({}))) as {
+      authenticated?: boolean;
+      userId?: string;
+      message?: string;
+      error_type?: string;
+    };
+    const cookies2 = r2.headers.getSetCookie?.() || [];
+    const sid = cookies2.map((c) => c.split(";")[0]).find((c) => c.startsWith("sessionid="))?.split("=")[1] || "";
+
+    if (data.authenticated && sid) {
+      this.sessionid = decodeURIComponent(sid);
+      this.csrftoken = csrf;
+      this.ownUserId = data.userId || "";
+      this.ownUsername = username;
+      await this.verifySession();
+      this.saveSession();
+      console.log(`[IG] Giriş başarılı: @${this.ownUsername}\n`);
+      return;
+    }
+
+    console.log(`\n[IG] Doğrudan şifreli giriş Instagram güvenlik duvarına takıldı (${data.error_type || data.message || r2.status}).`);
+    console.log("Tarayıcıdan Instagram'a girip 'sessionid' çerezini kopyalayarak devam edebilirsin.");
+    await this.loginWithSessionId();
   }
 
-  private async saveSession(username: string): Promise<void> {
+  private async loginWithSessionId(): Promise<void> {
+    const sid = await askQuestion("Instagram sessionid çerezini yapıştırın: ");
+    this.sessionid = decodeURIComponent(sid.replace(/^sessionid=/, "").trim());
+
+    const r1 = await fetch("https://www.instagram.com/", {
+      headers: { "User-Agent": UA, Cookie: `sessionid=${this.sessionid}` },
+    });
+    const cookies = r1.headers.getSetCookie?.() || [];
+    this.csrftoken =
+      cookies.map((c) => c.split(";")[0]).find((c) => c.startsWith("csrftoken="))?.split("=")[1] || "missing";
+
+    const ok = await this.verifySession();
+    if (!ok) {
+      throw new Error("Geçersiz veya süresi dolmuş sessionid.");
+    }
+    this.saveSession();
+    console.log(`[IG] Oturum doğrulandı: @${this.ownUsername}\n`);
+  }
+
+  private saveSession(): void {
     const absPath = path.resolve(this.sessionFilePath);
     const dir = path.dirname(absPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const serialized = await this.ig.state.serialize();
-    delete serialized.constants;
-    fs.writeFileSync(absPath, JSON.stringify({ username, state: serialized }, null, 2), "utf-8");
+    fs.writeFileSync(
+      absPath,
+      JSON.stringify(
+        {
+          sessionid: this.sessionid,
+          csrftoken: this.csrftoken,
+          ownUserId: this.ownUserId,
+          ownUsername: this.ownUsername,
+        },
+        null,
+        2
+      ),
+      "utf-8"
+    );
+  }
+
+  private headers(): Record<string, string> {
+    return {
+      "User-Agent": UA,
+      "X-IG-App-ID": IG_APP_ID,
+      "X-CSRFToken": this.csrftoken,
+      "X-Requested-With": "XMLHttpRequest",
+      Cookie: `sessionid=${this.sessionid}; csrftoken=${this.csrftoken}; ds_user_id=${this.ownUserId}`,
+      Referer: "https://www.instagram.com/",
+      Origin: "https://www.instagram.com",
+    };
+  }
+
+  private async apiGet(endpoint: string): Promise<any> {
+    const res = await fetch(`https://www.instagram.com${endpoint}`, { headers: this.headers() });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  private async apiPost(endpoint: string, params: Record<string, string>): Promise<any> {
+    const res = await fetch(`https://www.instagram.com${endpoint}`, {
+      method: "POST",
+      headers: { ...this.headers(), "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams(params).toString(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data as { message?: string }).message || `HTTP ${res.status}`);
+    return data;
   }
 
   async getInbox(): Promise<InboxThread[]> {
-    const feed = this.ig.feed.directInbox();
-    const threads = await feed.items();
-    return threads.slice(0, 20).map((t) => {
-      const otherUser = t.users[0];
+    const data = await this.apiGet("/api/v1/direct_v2/inbox/?limit=20");
+    const threads = data?.inbox?.threads || [];
+    return threads.map((t: any) => {
+      const otherUser = t.users?.[0];
       const lastItem = t.last_permanent_item;
       const fromMe = String(lastItem?.user_id || "") === this.ownUserId;
       const text =
@@ -183,7 +258,7 @@ export class TermuxInstagramClient {
       return {
         threadId: t.thread_id,
         username: otherUser?.username || t.thread_title || t.thread_id,
-        unread: Boolean((t as unknown as { read_state?: number }).read_state === 1) || !fromMe,
+        unread: t.read_state === 1 || !fromMe,
         lastMessageText: text,
         lastMessageFromMe: fromMe,
       };
@@ -191,17 +266,14 @@ export class TermuxInstagramClient {
   }
 
   async readThread(threadId: string): Promise<ThreadMessage[]> {
-    const feed = this.ig.feed.directThread({ thread_id: threadId, oldest_cursor: "" });
-    const items = await feed.items();
-    const recent = items.slice(0, 15).reverse();
+    const data = await this.apiGet(`/api/v1/direct_v2/threads/${threadId}/?limit=15`);
+    const items = (data?.thread?.items || []).slice(0, 15).reverse();
     const out: ThreadMessage[] = [];
 
-    for (const item of recent) {
+    for (const item of items) {
       const isMe = String(item.user_id) === this.ownUserId;
       let imageUrl: string | undefined;
-      const mediaUrl =
-        (item as unknown as { media?: { image_versions2?: { candidates?: Array<{ url: string }> } } })
-          .media?.image_versions2?.candidates?.[0]?.url;
+      const mediaUrl = item.media?.image_versions2?.candidates?.[0]?.url;
 
       if (mediaUrl && !isMe) {
         try {
@@ -211,7 +283,7 @@ export class TermuxInstagramClient {
             imageUrl = `data:image/jpeg;base64,${buf.toString("base64")}`;
           }
         } catch {
-          // ignore media fetch failure
+          // ignore
         }
       }
 
@@ -223,23 +295,37 @@ export class TermuxInstagramClient {
     return out;
   }
 
+  private async getUserId(username: string): Promise<string> {
+    const data = await this.apiGet(`/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`);
+    const id = data?.data?.user?.id;
+    if (!id) throw new Error(`Kullanıcı bulunamadı: @${username}`);
+    return String(id);
+  }
+
   async sendDM(username: string, message: string, threadId?: string): Promise<SendDMResult> {
     try {
-      if (threadId) {
-        const thread = this.ig.entity.directThread(threadId);
-        await thread.broadcastText(message);
-        return { ok: true };
+      let targetThreadId = threadId;
+      if (!targetThreadId) {
+        const userId = await this.getUserId(username);
+        const created = await this.apiPost("/api/v1/direct_v2/create_group_thread/", {
+          recipient_users: JSON.stringify([userId]),
+        });
+        targetThreadId = created?.thread_id;
       }
-      const userId = await this.ig.user.getIdByUsername(username);
-      const thread = this.ig.entity.directThread([String(userId)]);
-      await thread.broadcastText(message);
+      if (!targetThreadId) return { ok: false, error: "Sohbet ID oluşturulamadı" };
+
+      await this.apiPost("/api/v1/direct_v2/threads/broadcast/text/", {
+        thread_ids: JSON.stringify([targetThreadId]),
+        text: message,
+        action: "send_item",
+      });
       return { ok: true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (/feedback_required|spam|rate|limit|wait a few minutes/i.test(msg)) {
+      if (/feedback_required|spam|rate|limit|429/i.test(msg)) {
         return { ok: false, rateLimited: true, error: msg };
       }
-      if (/not found|blocked|restrict|cannot message/i.test(msg)) {
+      if (/not found|blocked|restrict|cannot message|404/i.test(msg)) {
         return { ok: false, blocked: true, error: msg };
       }
       return { ok: false, error: msg };
@@ -248,17 +334,17 @@ export class TermuxInstagramClient {
 
   async discoverUsers(limit = 5): Promise<string[]> {
     try {
-      const feed = this.ig.feed.discover();
-      const items = await feed.items();
-      const names = new Set<string>();
-      for (const item of items) {
-        const u = (item as unknown as { user?: { username?: string } }).user?.username;
+      const data = await this.apiGet("/api/v1/discover/ayml/");
+      const groups = data?.suggested_users?.suggestions || [];
+      const names: string[] = [];
+      for (const s of groups) {
+        const u = s?.user?.username;
         if (u && u.toLowerCase() !== this.ownUsername.toLowerCase()) {
-          names.add(u);
-          if (names.size >= limit) break;
+          names.push(u);
+          if (names.length >= limit) break;
         }
       }
-      return Array.from(names);
+      return names;
     } catch {
       return [];
     }
@@ -266,7 +352,7 @@ export class TermuxInstagramClient {
 
   async checkBlockStatus(username: string): Promise<{ blocked: boolean }> {
     try {
-      await this.ig.user.getIdByUsername(username);
+      await this.getUserId(username);
       return { blocked: false };
     } catch {
       return { blocked: true };
@@ -275,8 +361,8 @@ export class TermuxInstagramClient {
 
   async followUser(username: string): Promise<{ ok: boolean; error?: string }> {
     try {
-      const pk = await this.ig.user.getIdByUsername(username);
-      await this.ig.friendship.create(pk);
+      const id = await this.getUserId(username);
+      await this.apiPost(`/api/v1/friendships/create/${id}/`, {});
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -285,8 +371,8 @@ export class TermuxInstagramClient {
 
   async unfollowUser(username: string): Promise<{ ok: boolean; error?: string }> {
     try {
-      const pk = await this.ig.user.getIdByUsername(username);
-      await this.ig.friendship.destroy(pk);
+      const id = await this.getUserId(username);
+      await this.apiPost(`/api/v1/friendships/destroy/${id}/`, {});
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
