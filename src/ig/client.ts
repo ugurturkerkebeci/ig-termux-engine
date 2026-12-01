@@ -104,22 +104,48 @@ export class TermuxInstagramClient {
       this.ownUsername = loggedIn.username;
     } catch (err) {
       if (err instanceof IgCheckpointError) {
-        console.log("\n[IG] Güvenlik / E-posta doğrulaması istendi!");
-        await this.ig.challenge.auto(true);
-        const code = await askQuestion("E-posta veya SMS ile gelen doğrulama kodunu girin: ");
+        console.log("\n[IG] Güvenlik doğrulaması (Checkpoint) istendi!");
+        await this.ig.challenge.auto(true).catch(() => {});
+        const state = await this.ig.challenge.state().catch(() => null) as {
+          step_name?: string;
+          step_data?: { choice?: string; phone_number?: string; email?: string };
+        } | null;
+
+        if (state?.step_name === "select_verify_method") {
+          // Prefer WhatsApp ("2") -> SMS ("0") -> Email ("1")
+          const preferred = state.step_data?.phone_number ? "0" : "1";
+          console.log("[IG] Alternatif doğrulama yöntemi seçiliyor (WhatsApp / SMS)...");
+          await this.ig.challenge.selectVerifyMethod("2").catch(async () => {
+            await this.ig.challenge.selectVerifyMethod(preferred).catch(() => {});
+          });
+        }
+
+        const code = await askQuestion("WhatsApp / SMS / E-posta ile gelen doğrulama kodunu girin: ");
         await this.ig.challenge.sendSecurityCode(code);
         const user = await this.ig.account.currentUser();
         this.ownUserId = String(user.pk);
         this.ownUsername = user.username;
       } else if (err instanceof IgLoginTwoFactorRequiredError) {
         console.log("\n[IG] İki faktörlü doğrulama (2FA) istendi!");
-        const { two_factor_identifier } = err.response.body.two_factor_info;
-        const verificationMethod = err.response.body.two_factor_info.totp_two_factor_on ? "0" : "1";
-        const code = await askQuestion("2FA doğrulama kodunu girin: ");
+        const info = err.response.body.two_factor_info as {
+          two_factor_identifier: string;
+          totp_two_factor_on?: boolean;
+          whatsapp_two_factor_on?: boolean;
+          sms_two_factor_on?: boolean;
+        };
+        const verificationMethod = info.whatsapp_two_factor_on
+          ? "4"
+          : info.sms_two_factor_on
+            ? "1"
+            : info.totp_two_factor_on
+              ? "0"
+              : "1";
+        console.log(`[IG] Doğrulama yöntemi: ${info.whatsapp_two_factor_on ? "WhatsApp" : info.sms_two_factor_on ? "SMS" : "2FA"}`);
+        const code = await askQuestion("Gelen 2FA / WhatsApp / SMS kodunu girin: ");
         const loggedIn = await this.ig.account.twoFactorLogin({
           username,
           verificationCode: code,
-          twoFactorIdentifier: two_factor_identifier,
+          twoFactorIdentifier: info.two_factor_identifier,
           verificationMethod,
           trustThisDevice: "1",
         });
